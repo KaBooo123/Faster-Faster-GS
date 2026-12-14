@@ -1,5 +1,5 @@
-Faster-Faster-GS
-Copyright 2026 the Faster-Faster-GS authors
+FFGS
+Copyright 2026 the FFGS authors
 
 This project is a modified version of Faster-GS (https://github.com/nerficg-project/faster-gaussian-splatting),
 licensed under the Apache License, Version 2.0 (see LICENSE). The upstream history is kept in this repository;
@@ -31,4 +31,6 @@ Files added by this project:
   FasterGSCudaBackend/FasterGSCudaBackend/loss/src/fused_loss.cu
   FasterGSCudaBackend/FasterGSCudaBackend/torch_bindings/fused_loss.py
   NOTICE
-  bench/ (benchmark harness, tests, and a NeRFICG patch; the patch modifies NeRFICG, which is MIT-licensed)
+  bench/ (benchmark and profiling harness, tests, and a NeRFICG patch; the patch modifies NeRFICG, which is MIT-licensed;
+         bench/ext/train_3dgs_timed.py imports the official 3DGS code at run time and includes none of it)
+  results/ (raw measurements behind the paper)

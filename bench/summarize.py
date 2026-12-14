@@ -1,4 +1,4 @@
-"""Aggregates registry results into the dashboard table (dashboard/data.json) and prints a text table.
+"""Aggregates registry results and prints a text table (and, if <FFGS_ROOT>/dashboard/data.json exists, updates it).
 
 Per scene: quality metrics are averaged over seeds, train time and VRAM use the median over seeds.
 Dataset values are the mean over scenes (only shown as final when every scene has all seeds).
@@ -20,12 +20,12 @@ DISPLAY = {'baseline': 'Faster-GS', 'syncfree': 'Faster-GS+SyncFree', 'warpsync'
            'halfmomsr': 'Faster-GS+HalfMoments-SR', 'halfm1': 'Faster-GS+HalfFirstMoment',
            'combosr': 'Faster-GS+Combo-SR', 'leanshfl3': 'Faster-GS+LeanShuffle', 'lazyexactw': 'Faster-GS+WarpLazy',
            'bwdhoist2': 'Faster-GS+BwdHoist', 'fusedshi': 'Faster-GS+FusedShAdam',
-           'combofull3': 'Faster-GS+Combo-Full',
-           'cfnobh': 'Combo-Full − BwdHoist', 'cfnols': 'Combo-Full − LeanShuffle − BwdHoist'}
-NOTES = {'baseline': 'baseline · 本機量測', 'comboexact': 'SyncFree + FusedLoss + LeanLoop + WarpSync + LazyAdam-Exact',
-         'combosr': 'Combo-Exact + HalfMoments-SR', 'lazyexactw': '含前提 LazyAdam-Exact', 'bwdhoist2': '含前提 LeanShuffle',
-         'fusedshi': '含前提 LazyAdam-Exact + WarpLazy', 'combofull3': 'Combo-SR + LeanShuffle + BwdHoist + WarpLazy + FusedShAdam',
-         'cfnobh': '消融：Combo-Full 拿掉 BwdHoist', 'cfnols': '消融：Combo-Full 拿掉 LeanShuffle 與 BwdHoist'}
+           'combofull3': 'FFGS',
+           'cfnobh': 'FFGS − BwdHoist', 'cfnols': 'FFGS − LeanShuffle − BwdHoist'}
+NOTES = {'baseline': 'baseline · measured here', 'comboexact': 'SyncFree + FusedLoss + LeanLoop + WarpSync + LazyAdam-Exact',
+         'combosr': 'Combo-Exact + HalfMoments-SR', 'lazyexactw': 'includes LazyAdam-Exact', 'bwdhoist2': 'includes LeanShuffle',
+         'fusedshi': 'includes LazyAdam-Exact + WarpLazy', 'combofull3': 'Combo-SR + LeanShuffle + BwdHoist + WarpLazy + FusedShAdam',
+         'cfnobh': 'ablation: FFGS without BwdHoist', 'cfnols': 'ablation: FFGS without LeanShuffle and BwdHoist'}
 ORDER = ['baseline', 'syncfree', 'fusedloss', 'leanloop', 'warpsync', 'lazyadam', 'lazyexact', 'lazyexactw', 'fusedshi', 'halfmomsr', 'leanshfl3', 'bwdhoist2', 'comboexact', 'combosr', 'combofull3', 'cfnols', 'cfnobh']
 
 
@@ -33,8 +33,8 @@ TABLE_GPU = os.environ.get('FFGS_TABLE_GPU', 'NVIDIA RTX PRO 6000 Blackwell Serv
 
 
 # seeds per method: 3 for the baseline and the combinations (2026-11-17) and, since 2026-11-19, also for the 10 individual
-# methods inside Combo-Full; the failed or superseded methods stay at 1 seed (seed 0)
-SEEDS_FULL = {'baseline', 'comboexact', 'combosr', 'combofull3', 'syncfree', 'fusedloss', 'leanloop', 'warpsync', 'lazyexact',
+# methods inside FFGS; the failed or superseded methods stay at 1 seed (seed 0)
+SEEDS_FULL = {'baseline', 'fused', 'lazyadam', 'sparseadam', 'comboexact', 'combosr', 'combofull3', 'syncfree', 'fusedloss', 'leanloop', 'warpsync', 'lazyexact',
               'halfmomsr', 'leanshfl3', 'bwdhoist2', 'lazyexactw', 'fusedshi'}
 
 
@@ -44,8 +44,8 @@ def target_seeds(variant: str, n_seeds: int) -> int:
     return n_seeds if variant in SEEDS_FULL else 1
 
 
-# ablations of Combo-Full: measured interleaved with Combo-Full itself on seeds 3 and 4 (the baseline has no runs with
-# these seeds); their speedup is Combo-Full's 3-seed speedup times the paired Combo-Full / ablation ratio on seeds 3, 4
+# ablations of FFGS: measured interleaved with FFGS itself on seeds 3 and 4 (the baseline has no runs with
+# these seeds); their speedup is FFGS's 3-seed speedup times the paired FFGS / ablation ratio on seeds 3, 4
 ABLATION = {'cfnols', 'cfnobh'}
 ABLATION_SEEDS = (3, 4)
 ABLATION_REF = 'combofull3'
@@ -121,7 +121,7 @@ def aggregate(entries, n_seeds_full):
         t_var = mean(median(row['scenes'][s]['seed_train'].values()) for s in MIPNERF360)
         row['speedup'] = ref['speedup'] * t_ref / t_var
         row['speedup_seeds'] = len(ABLATION_SEEDS)
-        # shown on Combo-Full's basis so the column compares like with like; the raw seed 3/4 times go into the note
+        # shown on FFGS's basis so the column compares like with like; the raw seed 3/4 times go into the note
         row['measured_train_s'], row['ref_train_s'] = t_var, t_ref
         row['train_s'] = ref['train_s'] * t_var / t_ref
     for row in rows.values():
@@ -135,7 +135,9 @@ GPU_KEYS = {'NVIDIA RTX PRO 6000 Blackwell Server Edition': 'blackwell', 'NVIDIA
 GROUPS = {'outdoor': OUTDOOR, 'indoor': INDOOR, 'mipnerf360': MIPNERF360, 'tandt': TANDT, 'db': DEEPBLENDING, 'all13': ALL13}
 # runs on the A6000 and A100 before this date were development runs, not the GPU comparison (Table 4)
 T4_SINCE = '2026-11-19'
-# reference of each relative value: Faster-GS for Tables 1 and 2, Combo-Full for the Full - X ablation, 3DGS for Table 4
+# Ampere builds of the same commits (sm_80/sm_86) used for Table 4; the Blackwell builds stay untouched
+VARIANT_ALIAS = {'baseline_amp': 'baseline', 'combofull3_amp': 'combofull3'}
+# reference of each relative value: Faster-GS for Tables 1 and 2, FFGS for the Full - X ablation, 3DGS for Table 4
 REFS = ('baseline', 'combofull3', '3dgs')
 METRICS = ['psnr', 'ssim', 'lpips', 'train_s', 'vram_gib', 'n_gs_m']
 
@@ -155,7 +157,7 @@ def result_tables(entries):
         g = GPU_KEYS.get(e.get('gpu'))
         if g is None or (g != 'blackwell' and e.get('finished', '') < T4_SINCE):
             continue
-        runs[g][e['variant']][e['scene']].append(e)
+        runs[g][VARIANT_ALIAS.get(e['variant'], e['variant'])][e['scene']].append(e)
     out = {}
     for g, variants in runs.items():
         by_seed = {}  # variant -> scene -> seed -> run (latest commit of the variant on that scene)
@@ -230,7 +232,7 @@ def update_dashboard(rows, entries=()):
                           'runs_total': 9 * target_seeds(v, 3), 'seeds': target_seeds(v, 3),
                           'psnr': None, 'ssim': None, 'lpips': None, 'train_s': None, 'vram_gib': None, 'n_gs_m': None})
     if 'baseline' not in rows:
-        table.append({'method': 'Faster-GS', 'note': 'baseline · 本機量測', 'role': 'baseline', 'status': 'pending', 'runs_done': 0,
+        table.append({'method': 'Faster-GS', 'note': 'baseline · measured here', 'role': 'baseline', 'status': 'pending', 'runs_done': 0,
                       'runs_total': 27, 'psnr': None, 'ssim': None, 'lpips': None, 'train_s': None, 'vram_gib': None, 'n_gs_m': None})
     # reference first, then baseline, then others, then examples
     rank = {v: i for i, v in enumerate(ORDER)}
@@ -253,5 +255,5 @@ if __name__ == '__main__':
         for s, x in r['scenes'].items():
             print(f'   {s:9s} n={x["runs"]} PSNR {x["psnr"]:.2f} SSIM {x["ssim"]:.3f} LPIPS {x["lpips"]:.3f} '
                   f'train {x["train_s"]:.1f}s VRAM {x["vram_gib"]:.2f}GiB #Gs {x["n_gs_m"]:.2f}M  runs {x["psnr_runs"]} {x["train_runs"]}')
-    if not args.no_dashboard:
+    if not args.no_dashboard and DASH.exists():
         update_dashboard(rows, load_registry())

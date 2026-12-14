@@ -21,12 +21,12 @@ from pathlib import Path
 
 import yaml
 
-from common import (ALL13, BENCH, DEEPBLENDING, DEV_SCENES, GPU_INDEX, INDOOR, MIPNERF360, OUTDOOR, PYTHON, TANDT, append_registry, load_registry,
+from common import (ALL13, BENCH, DEEPBLENDING, DEV_SCENES, GPU_INDEX, INDOOR, MIPNERF360, OUTDOOR, PYTHON, TANDT, append_registry, load_registry, method_info,
                     extension_hash, method_dir, nerficg_commit, run_env, stable_hash, variant_commit, variant_dir)
 
 
 def base_config(variant: str) -> dict:
-    with open(method_dir(variant) / 'fastergs_garden.yaml') as f:
+    with open(method_dir(variant) / method_info(variant)[1]) as f:
         cfg = yaml.safe_load(f)
     cfg['GLOBAL']['GPU_INDICES'] = [0]
     cfg['TRAINING']['GUI']['ACTIVATE'] = False
@@ -63,7 +63,8 @@ def scene_config(variant: str, scene: str, seed: int, overrides: dict) -> dict:
     else:
         cfg['DATASET']['PATH'] = f'dataset/mipnerf360/{scene}'
         cfg['DATASET']['IMAGE_SCALE_FACTOR'] = 0.25 if scene in OUTDOOR else 0.5
-    cfg['TRAINING']['MODEL_NAME'] = f'bench_{variant}_{scene}_s{seed}'
+    # FFGS_RUN_TAG separates the output names of identical runs that execute at the same time (card checks)
+    cfg['TRAINING']['MODEL_NAME'] = f'bench_{variant}_{scene}_s{seed}' + os.environ.get('FFGS_RUN_TAG', '')
     for k, v in overrides.items():
         set_key(cfg, k, v)
     return cfg
@@ -169,13 +170,13 @@ def run_one(variant: str, scene: str, seed: int, overrides: dict, gpu: int, keep
     if proc.returncode != 0:
         print(f'[fail] {variant} {scene} seed {seed}, see {log_path}')
         return None
-    outs = sorted((nerficg_root / 'output' / 'FasterGS').glob(f'{cfg["TRAINING"]["MODEL_NAME"]}_*'), key=lambda p: p.stat().st_mtime)
+    outs = sorted((nerficg_root / 'output' / method_info(variant)[0]).glob(f'{cfg["TRAINING"]["MODEL_NAME"]}_*'), key=lambda p: p.stat().st_mtime)
     res = parse_outputs(outs[-1])
     if not keep_ckpt:
         for ckpt in (outs[-1] / 'checkpoints').glob('*.pt'):
             ckpt.unlink()
     entry = {**key, **res, **telemetry_summary(telemetry_path), 'load_mean': sum(loads) / max(len(loads), 1), 'load_max': max(loads, default=0.0),
-             'overrides': overrides, 'wall_s': time.time() - t0, 'log': str(log_path),
+             'overrides': overrides, 'wall_s': time.time() - t0, 'log': str(log_path), 'gpu_index': gpu,
              'finished': f'{datetime.datetime.now():%Y-%m-%d %H:%M:%S}'}
     append_registry(entry)
     print(f'[done] {variant} {scene} s{seed}: PSNR {res.get("psnr"):.2f} SSIM {res.get("ssim"):.3f} LPIPS {res.get("lpips"):.3f} '

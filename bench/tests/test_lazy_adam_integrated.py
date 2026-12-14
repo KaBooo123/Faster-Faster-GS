@@ -20,6 +20,7 @@ def main():
     parser.add_argument('--gpu', type=int, default=0)
     parser.add_argument('--scene', default='garden')
     parser.add_argument('--variant', default='lazyadam')
+    parser.add_argument('--no-mid-flush', action='store_true', help='no global flush halfway (long-gap test)')
     args = parser.parse_args()
     os.environ['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
     os.environ['CUDA_VISIBLE_DEVICES'] = str(args.gpu)
@@ -96,12 +97,13 @@ def main():
                     gd['lr'] = next(g['lr'] for g in lazy.param_groups if g['name'] == gd['name'])
                     gd['params'][0].grad = grads[gd['name']]
                 dense.step()
-                if lazy.step_count == args.start + args.steps // 2:
+                if not args.no_mid_flush and lazy.step_count == args.start + args.steps // 2:
                     lazy.flush()
             lazy.step = step_both
         orig_iter(self, iteration, ds)
         if iteration == args.start + args.steps - 1:
             lazy = gs.optimizer
+            gap = (lazy.step_count - lazy.last_step).clone()  # steps each Gaussian still lags before the final flush
             lazy.flush()
             dense = test['dense']
             lazy_snap, dense_snap, start = snapshot(lazy), snapshot(dense), test['start_snapshot']
@@ -118,6 +120,19 @@ def main():
                       f'(mean/motion {rel:.2e}) | m max diff {(ml - md).abs().max().item():.2e} v max rel diff '
                       f'{((vl - vd).abs() / vd.abs().clamp_min(1e-30)).max().item():.2e}')
             print(f'RESULT worst mean-diff / motion = {worst:.2e}')
+            # the same comparison split by the length of the last gap (long invisibility)
+            print(f'  final gap: max {int(gap.max())}, mean {gap.float().mean().item():.1f}')
+            for lo, hi in [(0, 10), (11, 100), (101, 1000), (1001, 5000), (5001, 10 ** 9)]:
+                sel = (gap >= lo) & (gap <= hi)
+                n_sel = int(sel.sum())
+                if n_sel == 0:
+                    continue
+                parts = []
+                for name in lazy_snap:
+                    (pl, _, _), (pd, _, _), (p0, _, _) = lazy_snap[name], dense_snap[name], start[name]
+                    motion = (pd[sel] - p0[sel]).abs().mean().item()
+                    parts.append(f'{name} {(pl[sel] - pd[sel]).abs().mean().item() / max(motion, 1e-30):.2e}')
+                print(f'  gap {lo}-{hi if hi < 10 ** 9 else "inf"}: {n_sel:,} Gaussians | mean-diff / motion: ' + ', '.join(parts))
             sys.stdout.flush()
             os._exit(0)
 

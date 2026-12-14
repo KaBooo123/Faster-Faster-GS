@@ -1,226 +1,164 @@
-# Faster-Faster-GS
+# FFGS: Eliminating Optimizer and Host-Synchronization Overheads in 3D Gaussian Splatting Training
 
-這是平行程式設計課程的期末專題：在不降低影像品質的前提下，讓 [Faster-GS](https://github.com/nerficg-project/faster-gaussian-splatting) 的訓練再更快。
-目前的版本在程式和量測紀錄裡叫做 **Faster-GS+Combo-Full**，它在 Faster-GS 之上結合了十項優化。
+FFGS makes [Faster-GS](https://github.com/nerficg-project/faster-gaussian-splatting) train about 2× faster without changing image quality.
 
-## 結果
+Once the rasterizer is fast, two overheads dominate 3DGS training:
+- a dense optimizer that updates every Gaussian in every iteration;
+- host synchronization that leaves the GPU idle.
 
-Mip-NeRF360 全部 9 個場景，NVIDIA RTX PRO 6000 Blackwell，每個方法 3 個 seed。品質指標取 seed 平均，訓練時間和 VRAM 取每個場景的 seed 中位數，表中數值都是 9 個場景的平均。加速倍數和相同 seed 的 Faster-GS 配對計算。
+FFGS removes both:
+- It takes host–device synchronization out of the training loop.
+- It replaces dense Adam with an exact sparse update that touches only the visible Gaussians and stores the moments in bfloat16 with stochastic rounding.
+- It fuses the Adam update of the spherical-harmonics coefficients into the rasterizer's backward kernel.
 
-| 方法 | PSNR↑ | SSIM↑ | LPIPS↓ | 訓練時間↓ | VRAM↓ | #Gs | 加速 |
+On 13 scenes from Mip-NeRF 360, Tanks and Temples and Deep Blending, FFGS trains **2.18× faster than Faster-GS** and **8.9× faster than 3DGS** on an NVIDIA RTX PRO 6000 Blackwell GPU. Quality stays the same.
+
+## Results
+
+These results were measured on an NVIDIA RTX PRO 6000 Blackwell with three seeds per scene and averaged over the scenes of each dataset.
+- Quality is the mean over seeds.
+- Time and memory are the per-scene median over seeds.
+- Time covers the 30,000 training iterations only. It excludes data loading, evaluation and checkpointing.
+
+| Dataset | Method | PSNR↑ | SSIM↑ | LPIPS↓ | Time (s) | Peak memory (GiB) | #Gaussians (M) |
 |---|---|---|---|---|---|---|---|
-| Faster-GS | 27.535 | 0.8144 | 0.2544 | 231.6 s | 5.96 GiB | 2.70M | 1.00× |
-| Faster-GS+Combo-Full | 27.531 | 0.8146 | 0.2543 | 106.8 s | 5.76 GiB | 2.70M | 2.17× |
+| Mip-NeRF 360 | 3DGS | 27.52 | 0.814 | 0.256 | 904 (0.26×) | 8.84 | 2.73 |
+| | Faster-GS | 27.54 | 0.814 | 0.254 | 232 (1.00×) | 5.96 | 2.70 |
+| | **FFGS** | 27.53 | 0.815 | 0.254 | **107 (2.17×)** | 5.76 | 2.70 |
+| Tanks and Temples | 3DGS | 23.84 | 0.850 | 0.203 | 573 (0.25×) | 4.74 | 1.57 |
+| | Faster-GS | 23.81 | 0.850 | 0.205 | 143 (1.00×) | 3.25 | 1.53 |
+| | **FFGS** | 23.82 | 0.850 | 0.204 | **76 (1.88×)** | 3.07 | 1.53 |
+| Deep Blending | 3DGS | 29.80 | 0.906 | 0.305 | 981 (0.20×) | 8.16 | 2.51 |
+| | Faster-GS | 29.77 | 0.906 | 0.305 | 192 (1.00×) | 5.76 | 2.54 |
+| | **FFGS** | 29.81 | 0.906 | 0.304 | **75 (2.55×)** | 5.38 | 2.54 |
 
-## 十項優化
+Average training time in seconds over all 13 scenes on three GPUs. The same code runs unchanged on each:
 
-| 名稱 | 做了什麼 |
-|---|---|
-| SyncFree | 拿掉每次迭代裡 loss 記錄和相機上傳造成的 CPU–GPU 同步，CPU 可以一直往前排 kernel。 |
-| FusedLoss | L1 和 D-SSIM 合成一個 autograd 節點，loss 的前向和反向從 24 個 kernel 變成 6 個。 |
-| LeanLoop | 拿掉訓練迴圈裡每次迭代的 Python 額外開銷，例如模式切換、學習率查詢和 optimizer step 的包裝層。 |
-| WarpSync | blend forward 在 block barrier 之前先讓 warp 重新會合，barrier 不再占用整個 SM 的所有 barrier 單元，每個 SM 可以同時放 8 個 block，原本只能放 1 個。 |
-| LazyAdam-Exact | Adam 只更新目前視角看得到的高斯。被跳過的步數在高斯再次被渲染之前用封閉解補上，所以參數和一般 Adam 完全一致。 |
-| HalfMoments-SR | Adam 的 m 和 v 用 bfloat16 儲存；v 使用隨機捨入，衰減才不會出現偏差。 |
-| LeanShuffle | blend backward 只用 warp shuffle 傳遞 lane 之間會改變的 4 個像素值，另外 5 個常數改從 shared memory 的環狀緩衝區讀取。 |
-| BwdHoist | 把每個高斯固定不變的係數移出 blend backward 的像素迴圈，迴圈結束後只乘一次。建立在 LeanShuffle 之上。 |
-| WarpLazy | lazy Adam 和補更新的 kernel 改成一個 warp 處理 32 個高斯，32 個都看不到時整個 warp 直接跳過。建立在 LazyAdam-Exact 之上。 |
-| FusedShAdam | SH 高階係數的 lazy Adam 更新直接在 preprocess backward 裡完成，它們的梯度不必寫回 global memory。建立在 LazyAdam-Exact 和 WarpLazy 之上。 |
+| GPU | 3DGS | Faster-GS | FFGS | vs. Faster-GS | vs. 3DGS |
+|---|---|---|---|---|---|
+| RTX PRO 6000 Blackwell | 865 | 212 | 97 | 2.18× | 8.9× |
+| RTX A6000 | 1604 | 389 | 214 | 1.81× | 7.5× |
+| A100 80GB | 1235 | 253 | 177 | 1.43× | 7.0× |
 
-LazyAdam-Exact 假設看不到的高斯除了 Adam 本身以外不會收到任何更新，所以開啟 MCMC、3D filter、PPISP，或 opacity / scale 正則化時，訓練會直接報錯。
+## Techniques
 
-## Repository 結構
+FFGS consists of ten techniques applied to Faster-GS. They are grouped by the bottleneck they remove.
 
-- 方法程式碼維持上游的結構，安裝到 NeRFICG 的 `src/Methods/FasterGS`，安裝方式見下方原本的說明。
-- `bench/` 是量測與 profiling 工具：
-  - `variants.py`：為每個版本建立獨立的 NeRFICG clone 和 Faster-GS worktree，並編譯它的 CUDA backend；
-  - `run_bench.py`、`run_suite.py`：跑完整訓練，多個版本交錯執行，每次結果記錄到 registry；支援 Mip-NeRF360、Tanks and Temples、Deep Blending；
-  - `summarize.py`：把 registry 整理成結果表；
-  - `eval_images.py`：用和 NeRFICG 相同的算法計算測試影像的 PSNR、SSIM、LPIPS，用來評估外部方法；
-  - `prof/`：nsys 和 ncu 的輔助腳本；
-  - `tests/`：各項優化的等價性與精度測試；
-  - `patches/`：NeRFICG 的一個小修改，記錄訓練迴圈的實際時間。
+| Group | Technique | What it does |
+|---|---|---|
+| Host | SyncFree | Removes the CPU–GPU synchronizations caused by loss logging and camera uploads, so the CPU keeps enqueuing kernels ahead of the GPU. |
+| | FusedLoss | Merges L1 and D-SSIM into one autograd node. The loss forward and backward go from 24 kernels to 6. |
+| | LeanLoop | Removes per-iteration Python overhead from the training loop, such as mode switches, learning-rate lookups and optimizer-step wrappers. |
+| Sparse optimizer | LazyAdam-Exact | Updates only the Gaussians visible in the current view. The skipped steps are applied in closed form before a Gaussian is rendered again, so the parameters follow dense Adam. |
+| | WarpLazy | Runs the lazy Adam and catch-up kernels with one warp per 32 Gaussians. A warp whose 32 Gaussians are all invisible exits at once. |
+| | HalfMoments-SR | Stores the Adam moments m and v in bfloat16. v uses stochastic rounding so that its decay stays unbiased. |
+| Fusion | FusedShAdam | Performs the lazy Adam update of the higher-order SH coefficients inside the preprocess backward kernel, so their gradients are never written to global memory. |
+| Raster kernels | WarpSync | Reconverges the warps of the blend forward kernel before the block barrier. The barrier no longer occupies every barrier unit of the SM, so each SM holds 8 blocks instead of 1. |
+| | LeanShuffle | In blend backward, only the 4 per-pixel values that change between lanes go through warp shuffles. The other 5 constants are read from a ring buffer in shared memory. |
+| | BwdHoist | Moves the per-Gaussian constant factors out of the pixel loop of blend backward and applies them once after the loop. |
 
-## 重現量測
+## Requirements
 
-1. 依照下方原本的說明安裝 NeRFICG 和這個方法，然後套用計時修改：
-   `git -C <nerficg> am <本 repo>/bench/patches/0001-bench-record-wall-clock-time-of-the-training-loop.patch`
-2. 準備一個工作目錄，裡面放 `nerficg/`、`faster-gaussian-splatting/`（也就是本 repo）、`dataset/` 和一個空的 `variants/`，並把 `FFGS_ROOT` 指到這個目錄。其他可設定的環境變數：
-   - `FFGS_CONDA_ENV`：Python 環境；
-   - `FFGS_GPU`：nvidia-smi 的 GPU 編號；
-   - `CUDA_HOME`；
-   - `FGS_ARCH`：要編譯的 CUDA 架構，預設 `12.0`；
-   - `FFGS_CC`、`FFGS_CXX`：主機端編譯器。
-3. 建立、編譯並量測一個版本：
-   ```shell
-   python bench/variants.py create combofull --base main
-   python bench/variants.py build combofull
-   python bench/run_suite.py baseline,combofull --scenes all --seeds 0,1,2
-   python bench/summarize.py --no-dashboard
-   ```
-
-## 授權
-
-和上游 Faster-GS 一樣採用 Apache-2.0。本專題修改和新增的檔案列在 [NOTICE](./NOTICE)。
-
----
-
-# 原本的 Faster-GS README
-
-# Faster Gaussian Splatting
-![PyTorch](https://img.shields.io/badge/-PyTorch-EE4C2C?logo=PyTorch&logoColor=white)&nbsp;
-![CUDA](https://img.shields.io/badge/-CUDA-76B900?logo=NVIDIA&logoColor=white)&nbsp;
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
-
-<img src="resources/teaser.gif" height="342"/>
-
-__Progress accelerates when feedback cycles shrink.__  
-Ever wondered how much faster you could iterate in your [3D Gaussian Splatting](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) research by unifying the most impactful advances from its many follow-up works?  
-This repository presents our answer: the official implementation of “_Faster-GS: Analyzing and Improving Gaussian Splatting Optimization_”, an updated baseline for 3DGS optimization.
-
-> __Faster-GS: Analyzing and Improving Gaussian Splatting Optimization__  
-> [Florian Hahlbohm](https://fhahlbohm.github.io), [Linus Franke](https://lfranke.github.io/), [Martin Eisemann](https://graphics.tu-bs.de/people/eisemann), [Marcus Magnor](https://graphics.tu-bs.de/people/magnor)  
- _CVPR, June 2026_  
-> __[Project page](https://fhahlbohm.github.io/faster-gaussian-splatting)&nbsp;| [Paper](https://fhahlbohm.github.io/faster-gaussian-splatting/assets/hahlbohm2026fastergs.pdf)&nbsp;| [BibTeX](https://fhahlbohm.github.io/faster-gaussian-splatting/assets/hahlbohm2026fastergs.bib)__
-
-
-## Overview
-
-Faster-GS is a highly-optimized yet readable and extensible 3DGS implementation.
-Compared to other research codebases that are currently available, it is roughly 2-5x faster and uses less VRAM.
-We achieve this by combining ideas from multiple 3DGS follow-up works with our own improvements. If you are interested in the details, we recommend you read our paper.
-
-This repository has different branches that provide variants of Faster-GS. While we intentionally kept these variants separate to improve readability and modularity, there are no fundamental limitations with combining their respective features.
-
-The `main` branch provides our fast 3DGS implementation with many additional features. We hope that their joint availability within an optimized framework will accelerate future research.
-
-- Anti-aliasing improvements based on [Mip-Splatting](https://niujinshuchong.github.io/mip-splatting/)
-- MCMC densification based on [3DGS-MCMC](https://ubc-vision.github.io/3dgs-mcmc/)
-- Different Gaussian truncation modes enabled by a revised opacity interpretation within the rasterizer
-- Improved random initialization through visibility and/or mask-based carving
-- Random background color training to reduce false transparency
-- Even faster training through informed pruning from [Speedy-Splat](https://speedysplat.github.io/)
-- Handling of photometric variations in input images through [PPISP](https://research.nvidia.com/labs/sil/projects/ppisp/)
-- Warp-level culling for efficient blending from [Warp-Level Culling](https://plse-splats.github.io/faster-gaussian-splatting/)
-- Absolute gradient densification from [AbsGS](https://ty424.github.io/AbsGS.github.io/) using the selection strategy of [Gaussian Opacity Fields](https://niujinshuchong.github.io/gaussian-opacity-fields/)
-
-On the `FasterGSFused` branch, we went full nerd-mode and fused the backward pass and optimizer. It provides an additional speedup over our default implementation and also uses less VRAM. And the best part is that the code is still pretty clean. Great if you need every bit of performance or just like to train extra fast.
-
-The `FasterGS4D` branch provides an extension of our implementation to dynamic scene reconstruction with [4D Gaussians](https://fudan-zvg.github.io/4d-gaussian-splatting/). Compared to the original implementation by Yang et al., ours trains significantly faster and uses less VRAM without sacrificing quality.
-
-The `FasterGSTestbed` branch contains the implementation we used to develop, integrate, and evaluate all improvements we discuss in our paper. It allows you to individually enable/disable the components we evaluate in the ablation study of our paper. This branch is a great starting point if, for example, you can not afford the extra VRAM required by the improved backward pass and want to develop a VRAM-optimized implementation.
-
-On the `FasterGSBasis` branch, we provide our basis implementation described in the appendix of our paper. All other variants are built on top of this basis. We used it to develop and test multiple minor algorithmic and cleanup changes to ensure that they do not affect quality.
-
+- An NVIDIA GPU. We tested on RTX PRO 6000 Blackwell, RTX A6000 and A100.
+- Linux.
+- CUDA Toolkit 12.8 and a compatible C++ compiler.
+- PyTorch 2.8. NVIDIA driver 580 was used for the results above.
+- [Anaconda / Miniconda](https://www.anaconda.com/docs/getting-started/miniconda/install).
 
 ## Installation
 
-Our implementation is provided as an extension to [NeRFICG](https://github.com/nerficg-project), a radiance field and view synthesis framework actively maintained and developed by our research group.
+FFGS is a method for the [NeRFICG](https://github.com/nerficg-project/nerficg) framework. It keeps the NeRFICG method name `FasterGS`.
 
-__Easy integration into existing codebases:__  
-We understand that for compatibility with previous or current projects you might not be able to immediately switch from your current 3DGS framework.
-Therefore, we tried to make it as easy as possible to integrate the most impactful improvements into existing codebases. Our CUDA backend can be installed into an existing environment as a PyTorch extension through the following command:
-```shell
-pip install git+https://github.com/nerficg-project/faster-gaussian-splatting/#subdirectory=FasterGSCudaBackend --no-build-isolation
-```
-Integrating the key features of this extension into the official 3DGS codebase (`graphdeco-inria/gaussian-splatting`) requires only minimal code changes.  
-A reference implementation is available [here](https://github.com/fhahlbohm/gaussian-splatting).
-
-__That being said, we encourage you to give the native implementation a shot as it provides the full performance improvements as well as a ton of additional features. We also tried to make the code as readable and extensible as possible by optimizing and refactoring the PyTorch and CUDA code of all integrated methods.__
-
-
-### Requirements
-
-- An NVIDIA GPU
-- Linux (preferred) or Windows
-- A recent CUDA SDK ([CUDA Toolkit 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive) recommended) and a compatible C++ compiler
-- [Anaconda / Miniconda](https://www.anaconda.com/docs/getting-started/miniconda/install) installed
-
-
-### Setup
-
-As a preparatory step, the [NeRFICG framework](https://github.com/nerficg-project/nerficg) needs to be set up.
-Please follow the instructions in its README to set up a compatible Conda environment.
-
-Now add Faster-GS as an additional method by cloning this repository into `src/Methods/FasterGS`:
-```shell
-# HTTPS
-git clone https://github.com/nerficg-project/faster-gaussian-splatting.git src/Methods/FasterGS
-```
-or
-```shell
-# SSH
-git clone git@github.com:nerficg-project/faster-gaussian-splatting.git src/Methods/FasterGS
-```
-
-Next, install all method-specific dependencies and CUDA extensions using:
-```shell
-python ./scripts/install.py -m FasterGS
-```
-
-_Note: The framework determines on-the-fly what extra modules need to be installed. Sometimes this causes unnecessary errors/warnings that can interrupt the installation process. In this case, first try to rerun the command before investigating the error in detail._
-
-
-### Variants
-
-Installing one of our Faster-GS variants (e.g., `FasterGS4D`) from their respective branch can be achieved by
-```shell
-# HTTPS
-git clone --single-branch -b FasterGS4D https://github.com/nerficg-project/faster-gaussian-splatting.git src/Methods/FasterGS4D
-```
-or
-```shell
-# SSH
-git clone --single-branch -b FasterGS4D git@github.com:nerficg-project/faster-gaussian-splatting.git src/Methods/FasterGS4D
-```
-and then
-```shell
-python ./scripts/install.py -m FasterGS4D
-```
-
+1. Set up NeRFICG and its Conda environment by following its README.
+2. Clone this repository into the NeRFICG method directory and install the CUDA extensions:
+   ```shell
+   git clone https://github.com/KaBooo123/Faster-Faster-GS.git src/Methods/FasterGS
+   python ./scripts/install.py -m FasterGS
+   ```
+   The framework decides on the fly which extra modules to install, and sometimes this prints unnecessary errors. If so, run the command again before looking into the error.
 
 ## Usage
 
-The Faster-GS method is fully compatible with the NeRFICG scripts in the `scripts/` directory.
-This includes config file generation via `create_config.py`,
-training via `train.py`/`sequential_train.py`/`benchmark.py`,
-inference and performance benchmarking via `inference.py`,
-exporting trained models to .ply files via `convert_to_ply.py`,
-and interactive rendering via `gui.py`.
+Training, inference and export work with the standard NeRFICG scripts in `scripts/`.
 
-For detailed instructions, please refer to the [NeRFICG repository](https://github.com/nerficg-project/nerficg).
+The example config is `fastergs_garden.yaml`. It trains the Mip-NeRF 360 garden scene for 30,000 iterations. The dataset path is set in its `PATH` entry.
 
+```shell
+python ./scripts/train.py -c src/Methods/FasterGS/fastergs_garden.yaml
+```
 
-## Acknowledgements
+See the [NeRFICG repository](https://github.com/nerficg-project/nerficg) for the other scripts: config generation, inference, `.ply` export and the GUI.
 
-This work was partially funded by the DFG projects
-[Real-Action VR](https://graphics.tu-bs.de/projects/real-action-vr) (ID 523421583) and
-[Increasing Realism of Omnidirectional Videos in Virtual Reality](https://graphics.tu-bs.de/projects/increasing-perceived-realism-in-omnidirectional-visual-media) (ID 491805996).  
-Linus Franke was supported by the ERC Advanced Grant [NERPHYS](https://project.inria.fr/nerphys) (ID 101141721).
+## Reproducing the measurements
 
-We thank the authors of the following works, whose ideas and open-source implementations form the foundation of this project:
-- Kerbl et al. [_3D Gaussian Splatting for Real-Time Radiance Field Rendering._](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) SIGGRAPH 2023.
-- Radl et al. [_StopThePop: Sorted Gaussian Splatting for View-Consistent Real-time Rendering._](https://r4dl.github.io/StopThePop/) SIGGRAPH 2024.
-- Mallick et al. [_Taming 3DGS: High-Quality Radiance Fields with Limited Resources._](https://humansensinglab.github.io/taming-3dgs/) SIGGRAPH Asia 2024.
-- Schütz et al. [_Splatshop: Efficiently Editing Large Gaussian Splat Models._](https://publications.graphics.tudelft.nl/papers/822) HPG 2025.
-- Yang et al. [_Real-time Photorealistic Dynamic Scene Representation and Rendering with 4D Gaussian Splatting._](https://fudan-zvg.github.io/4d-gaussian-splatting/) ICLR 2024.
-- Yu et al. [_Mip-Splatting: Alias-free 3D Gaussian Splatting._](https://niujinshuchong.github.io/mip-splatting/) CVPR 2024.
-- Kheradmand et al. [_3D Gaussian Splatting as Markov Chain Monte Carlo._](https://ubc-vision.github.io/3dgs-mcmc/) NeurIPS 2024.
-- Hanson et al. [_Speedy-Splat: Fast 3D Gaussian Splatting with Sparse Pixels and Sparse Primitives._](https://speedysplat.github.io/) CVPR 2025.
-- Deutsch et al. [_PPISP: Physically-Plausible Compensation and Control of Photometric Variations in Radiance Field Reconstruction._](https://research.nvidia.com/labs/sil/projects/ppisp/) CVPR 2026.
-- Yang et al. [_Warp-Level Culling for Efficient Blending in 3D Gaussian Splatting._](https://plse-splats.github.io/faster-gaussian-splatting/) HPG 2026.
-- Ye et al. [_AbsGS: Recovering Fine Details for 3D Gaussian Splatting._](https://ty424.github.io/AbsGS.github.io/) ACM MM 2024.
-- Yu et al. [_Gaussian Opacity Fields: Efficient Adaptive Surface Reconstruction in Unbounded Scenes._](https://niujinshuchong.github.io/gaussian-opacity-fields/) SIGGRAPH Asia 2024.
-- Kopanas [_What the 3DGS Literature Left on the Table._](https://grgkopanas.github.io/3dgs_cuda_blog/) Blog post 2026.
+`bench/` holds the benchmark and profiling harness used for the paper.
 
-We also thank [Janusch Patas (aka. MrNeRF)](https://github.com/MrNeRF) for partially inspiring this project with his open-source bounty for [LichtFeld Studio](https://lichtfeld.io/), where an early version of our work was the [winning submission](https://github.com/MrNeRF/LichtFeld-Studio/pull/245) and has since become one of its core components.
+1. **Prepare a workspace.** Install NeRFICG as above and apply the timing patch, which records the wall-clock time of the training loop:
+   ```shell
+   git -C <nerficg> am <this repository>/bench/patches/0001-bench-record-wall-clock-time-of-the-training-loop.patch
+   ```
+   Then create a workspace directory containing:
+   - `nerficg/`
+   - `faster-gaussian-splatting/` (this repository)
+   - `dataset/` (`mipnerf360/`, `tandt_db/tandt/`, `tandt_db/db/`)
+   - an empty `variants/`
 
+   Point `FFGS_ROOT` at the workspace.
+2. **Set the optional environment variables.**
 
-## License and Citation
+   | Variable | Meaning |
+   |---|---|
+   | `FFGS_CONDA_ENV` | Python environment |
+   | `FFGS_GPU` | nvidia-smi index of the GPU |
+   | `CUDA_HOME` | CUDA toolkit |
+   | `FGS_ARCH` | CUDA architecture to compile for (default `12.0`) |
+   | `FFGS_CC`, `FFGS_CXX` | host compilers |
+   | `FFGS_REGISTRY` | result file (default `bench/results/registry.jsonl`) |
 
-This project is licensed under the Apache License 2.0 (see [LICENSE](LICENSE)).
+3. **Build and benchmark the variants.** Each variant gets its own NeRFICG clone and a git worktree of this repository. Runs of different variants are interleaved, and every run is appended to the registry.
+   ```shell
+   python bench/variants.py create ffgs --base main
+   python bench/variants.py create baseline --base 4f8e186   # upstream Faster-GS
+   python bench/variants.py build ffgs
+   python bench/variants.py build baseline
+   python bench/run_suite.py baseline,ffgs --scenes all --seeds 0,1,2
+   python bench/summarize.py --no-dashboard
+   ```
 
-If you use this project in your research, please cite our paper:
+Other tools:
+
+| Path | Purpose |
+|---|---|
+| `bench/make_fullx.py` | Builds the leave-one-out variants (FFGS minus one technique) |
+| `bench/run_external.py` | Benchmarks 3DGS and Taming-3DGS† from `<FFGS_ROOT>/baselines/` |
+| `bench/eval_images.py` | Computes PSNR, SSIM and LPIPS with the same code as NeRFICG |
+| `bench/prof/` | nsys and ncu helpers; `fig2_nsys.sh` captures the per-stage breakdown of the training iteration |
+| `bench/tests/` | Equivalence and precision tests of the techniques, plus `lazy_probe.py`, which checks the catch-up candidate set against the true visible set and records the memory of every iteration |
+
+## Raw results
+
+`results/` contains every run behind the paper. You can recompute the tables without training.
+
+| File | Content |
+|---|---|
+| `registry.jsonl` | 1,356 training runs on the three GPUs: variant, scene, seed, quality, time, memory, number of Gaussians and GPU telemetry |
+| `registry_scaling.jsonl` | Scalability sweep on garden, with different densification thresholds and resolutions |
+| `paper_data.json` | Per-scene values used for the paper's tables and figures |
+
+To print the per-scene and per-dataset tables:
+
+```shell
+FFGS_REGISTRY=results/registry.jsonl python bench/summarize.py --no-dashboard
+```
+
+The variant names in the registry are internal:
+- `baseline` is Faster-GS.
+- `combofull3` is FFGS.
+- A `_amp` suffix marks the builds of the same commit for the A6000 and A100.
+
+## Based on Faster-GS
+
+FFGS is built on Faster-GS by Hahlbohm et al. ([project page](https://fhahlbohm.github.io/faster-gaussian-splatting), [repository](https://github.com/nerficg-project/faster-gaussian-splatting)). The upstream history is kept in this repository, and upstream commit `4f8e186` is the starting point of our changes. If you use this code, please also cite Faster-GS:
 
 ```bibtex
 @misc{hahlbohm2026fastergs,
@@ -233,3 +171,11 @@ If you use this project in your research, please cite our paper:
   url           = {https://arxiv.org/abs/2602.09999},
 }
 ```
+
+## Citation
+
+The BibTeX entry for FFGS will be added with the camera-ready version of the paper.
+
+## License
+
+Apache License 2.0, the same as Faster-GS (see [LICENSE](LICENSE)). [NOTICE](NOTICE) lists the files this project modifies and adds.

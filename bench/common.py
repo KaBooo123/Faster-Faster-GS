@@ -13,7 +13,7 @@ FGS_REPO = ROOT / 'faster-gaussian-splatting'
 VARIANTS = ROOT / 'variants'
 DATASET = ROOT / 'dataset'
 BENCH = Path(__file__).resolve().parent
-REGISTRY = BENCH / 'results' / 'registry.jsonl'
+REGISTRY = Path(os.environ.get('FFGS_REGISTRY', BENCH / 'results' / 'registry.jsonl'))
 CONDA_ENV = Path(os.environ.get('FFGS_CONDA_ENV', sys.prefix))  # Python environment with PyTorch and NeRFICG requirements
 PYTHON = CONDA_ENV / 'bin' / 'python'
 BASE_COMMIT = '4f8e186'
@@ -32,19 +32,28 @@ def variant_dir(name: str) -> Path:
     return VARIANTS / name
 
 
+# variants built from another upstream branch: (NeRFICG method name, config file, CUDA backend directory)
+METHOD_INFO = {'fused': ('FasterGSFused', 'fastergsfused_garden.yaml', 'FasterGSFusedCudaBackend')}
+DEFAULT_METHOD = ('FasterGS', 'fastergs_garden.yaml', 'FasterGSCudaBackend')
+
+
+def method_info(name: str) -> tuple:
+    return METHOD_INFO.get(name, DEFAULT_METHOD)
+
+
 def method_dir(name: str) -> Path:
-    return variant_dir(name) / 'nerficg' / 'src' / 'Methods' / 'FasterGS'
+    return variant_dir(name) / 'nerficg' / 'src' / 'Methods' / method_info(name)[0]
 
 
 def backend_dir(name: str) -> Path:
-    return method_dir(name) / 'FasterGSCudaBackend'
+    return method_dir(name) / method_info(name)[2]
 
 
 def run_env(name: str, gpu: int = GPU_INDEX) -> dict:
     env = dict(os.environ)
     env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'  # match nvidia-smi numbering (CUDA's default order is fastest-first)
     env['CUDA_VISIBLE_DEVICES'] = str(gpu)
-    env['PYTHONPATH'] = str(backend_dir(name))  # in-place built extension of this variant
+    env['PYTHONPATH'] = str(backend_dir(name)) + (':' + os.environ['FFGS_EXTRA_PYTHONPATH'] if os.environ.get('FFGS_EXTRA_PYTHONPATH') else '')  # in-place built extension of this variant; optional extra path, e.g. extensions built for another GPU architecture
     cuda_home = os.environ.get('CUDA_HOME', '/usr/local/cuda')
     env['PATH'] = f'{CONDA_ENV / "bin"}:{cuda_home}/bin:' + env.get('PATH', '')
     env['CUDA_HOME'] = cuda_home
@@ -104,6 +113,10 @@ def load_registry() -> list[dict]:
 
 
 def append_registry(entry: dict) -> None:
+    import fcntl  # runs on several GPUs may finish at the same time
     REGISTRY.parent.mkdir(parents=True, exist_ok=True)
     with open(REGISTRY, 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
         f.write(json.dumps(entry, sort_keys=True) + '\n')
+        f.flush()
+        fcntl.flock(f, fcntl.LOCK_UN)

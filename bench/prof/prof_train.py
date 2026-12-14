@@ -33,6 +33,9 @@ def main():
     parser.add_argument('--out-root', default=None, help='override NeRFICG output root')
     parser.add_argument('--overrides', default='{}')
     parser.add_argument('--probe', action='store_true', help='read probe counters in stats windows (probe variant only)')
+    parser.add_argument('--log-candidates', action='store_true')  # E7
+    parser.add_argument('--log-warps', type=lambda x: [int(v) for v in x.split(',')], default=None)  # window starts, 20 steps each
+    parser.add_argument('--extra-pythonpath', default='')  # passed explicitly because sudo (ncu) drops the environment
     args = parser.parse_args()
     args.out = str(Path(args.out).resolve())
     if args.out_root:
@@ -46,6 +49,9 @@ def main():
     from common import backend_dir, variant_dir  # noqa: E402
 
     sys.path.insert(0, str(backend_dir(args.variant)))
+    extra = args.extra_pythonpath or os.environ.get('FFGS_EXTRA_PYTHONPATH')  # e.g. A100 builds of SimpleKNN / MortonEncoding
+    if extra:
+        sys.path.insert(0, extra)
     NERFICG = variant_dir(args.variant) / 'nerficg'
     os.chdir(NERFICG)
     sys.path.insert(0, str(NERFICG / 'scripts'))
@@ -75,19 +81,23 @@ def main():
     from Implementations import Methods as MI  # noqa: E402
     from Implementations import Datasets as DI  # noqa: E402
 
-    trainer = MI.get_training_instance(method='FasterGS', checkpoint=None)
+    from common import method_info  # noqa: E402
+    METHOD = method_info(args.variant)[0]  # FasterGS, or FasterGSFused for the upstream fused branch
+    trainer = MI.get_training_instance(method=METHOD, checkpoint=None)
     dataset = DI.get_dataset(dataset_type=Framework.config.GLOBAL.DATASET_TYPE, path=Framework.config.DATASET.PATH)
 
-    import Methods.FasterGS.Trainer as T  # noqa: E402
-    import Methods.FasterGS.Loss as L  # noqa: E402
+    import importlib  # noqa: E402
+    T = importlib.import_module(f'Methods.{METHOD}.Trainer')
+    L = importlib.import_module(f'Methods.{METHOD}.Loss')
+    TrainerCls, LossCls = getattr(T, f'{METHOD}Trainer'), getattr(L, f'{METHOD}Loss')
     # NeRFICG imports the bindings through a relative package path, so patch every loaded copy of the modules
     raster_modules = [m for n, m in list(sys.modules.items()) if n.endswith('torch_bindings.rasterization')]
     adam_modules = [m for n, m in list(sys.modules.items()) if n.endswith('torch_bindings.adam')]
-    assert raster_modules and adam_modules, 'Faster-GS bindings not loaded'
+    assert raster_modules, 'Faster-GS bindings not loaded'  # the fused branch has no separate adam bindings
     R = raster_modules[0]
 
     nvtx = torch.cuda.nvtx
-    state = {'iteration': -1, 'stats': [], 'timeline': []}
+    state = {'iteration': -1, 'stats': [], 'timeline': [], 'candidates': [], 'warps': []}
 
 
     def in_stats_window(it: int) -> bool:
@@ -105,13 +115,16 @@ def main():
             nvtx.range_push('raster_fwd')
             out = self._c.forward(*a, **k)
             nvtx.range_pop()
-            state['last_fwd'] = {'n_instances': int(out[5]), 'n_buckets': int(out[6])}
+            if METHOD == 'FasterGS':
+                state['last_fwd'] = {'n_instances': int(out[5]), 'n_buckets': int(out[6])}
             return out
 
         def backward(self, *a, **k):
             nvtx.range_push('raster_bwd')
             out = self._c.backward(*a, **k)
             nvtx.range_pop()
+            if state.get('log_vis'):  # visible = n_touched_tiles > 0, i.e. non-zero mean/scale gradients (as in Obs. 2)
+                state['vis_mask'] = (out[0] != 0).any(1) | (out[1] != 0).any(1)
             if state.get('in_stats'):
                 # invisible Gaussians (n_touched_tiles == 0) get exactly zero mean/scale/rotation gradients
                 grad_means, grad_scales = out[0], out[1]
@@ -124,7 +137,7 @@ def main():
         m._C = proxy
     R = raster_modules[0]
 
-    _loss_forward = L.FasterGSLoss.forward
+    _loss_forward = LossCls.forward
 
 
     def loss_forward(self, *a, **k):
@@ -134,7 +147,7 @@ def main():
         return out
 
 
-    L.FasterGSLoss.forward = loss_forward
+    LossCls.forward = loss_forward
 
     def make_adam_step(orig):
         def adam_step(self, *a, **k):
@@ -160,7 +173,7 @@ def main():
 
     torch.Tensor.backward = tensor_backward
 
-    _orig_iter = T.FasterGSTrainer.training_iteration
+    _orig_iter = TrainerCls.training_iteration
 
 
     def training_iteration(self, iteration, ds):
@@ -173,10 +186,31 @@ def main():
         state['in_stats'] = in_stats_window(iteration)
         if args.probe and state['in_stats']:
             R._C._c.probe_read_reset()
+        state['log_vis'] = bool(args.log_warps) and any(w <= iteration < w + 20 for w in args.log_warps)
         t0 = time.perf_counter()
         nvtx.range_push(f'iter {iteration}')
         _orig_iter(self, iteration, ds)
         nvtx.range_pop()
+        if state.get('log_vis'):  # visible fraction vs. 32-Gaussian warps that contain a flagged Gaussian
+            opt = self.model.gaussians.optimizer
+
+            def warp_frac(mask):
+                pad = (-mask.numel()) % 32
+                return torch.cat([mask, torch.zeros(pad, dtype=torch.bool, device=mask.device)]).view(-1, 32).any(1).float().mean().item()
+            vis = state['vis_mask']; flags = opt.visibility_buffer() != 0; cand = opt.candidates != 0
+            state['warps'].append({'iteration': iteration, 'n_gaussians': vis.numel(),
+                                   'visible_frac': vis.float().mean().item(), 'warp_frac_visible': warp_frac(vis),
+                                   'flag_frac': flags.float().mean().item(), 'warp_frac_flags': warp_frac(flags),
+                                   'cand_frac': cand.float().mean().item(), 'warp_frac_candidates': warp_frac(cand)})
+        if args.log_candidates:  # E7: size of the pre-render catch-up set of LazyAdam-Exact
+            opt = self.model.gaussians.optimizer
+            opt.check_staleness = True
+            if iteration % 100 == 0 and opt.candidate_fractions:
+                vb = opt.visibility_buffer()
+                state['candidates'].append({'iteration': iteration, 'n_gaussians': self.model.gaussians.means.shape[0],
+                                            'candidate_frac': opt.candidate_fractions[-1],
+                                            'visible_frac': float((vb != 0).float().mean().item()),
+                                            'stale_visible_total': int(sum(int(x) for x in opt.stale_visible_counts))})
         if args.timeline or in_stats_window(iteration):
             torch.cuda.synchronize()
             dt = time.perf_counter() - t0
@@ -199,13 +233,13 @@ def main():
     for attr in ['callback_type', 'active', 'priority', 'start_iteration', 'end_iteration', 'iteration_stride']:
         setattr(training_iteration, attr, getattr(_orig_iter, attr))
     training_iteration.__name__ = 'training_iteration'
-    T.FasterGSTrainer.training_iteration = training_iteration
+    TrainerCls.training_iteration = training_iteration
 
     trainer.run(dataset)
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, 'w') as f:
-        json.dump({'args': vars(args), 'stats': state['stats'], 'timeline': state['timeline']}, f)
+        json.dump({'args': vars(args), 'stats': state['stats'], 'timeline': state['timeline'], 'candidates': state['candidates'], 'warps': state['warps']}, f)
     print(f'wrote {args.out}')
     Framework.teardown()
 
